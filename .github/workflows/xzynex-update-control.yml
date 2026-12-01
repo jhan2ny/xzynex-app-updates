@@ -1,0 +1,234 @@
+name: xZynex Update Control
+
+# Review candidate. Install on the default branch only after approval.
+# Upload the owner-signed APK to a GitHub Release first.
+# The custom control center can later upload the APK and dispatch this workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      new_tag:
+        description: 'New release tag (existing published release)'
+        type: string
+        required: true
+      apk_asset:
+        description: 'Exact APK asset filename'
+        type: string
+        required: true
+      update_grace:
+        description: 'Update grace time: empty = no limit, or 1h to 24h'
+        type: string
+        required: false
+        default: ''
+      outdated_grace:
+        description: 'Outdated installation grace: empty = no limit, or 1h to 24h'
+        type: string
+        required: false
+        default: ''
+      whats_new:
+        description: 'Optional editable release notes (empty = use GitHub release notes)'
+        type: string
+        required: false
+        default: ''
+      publish:
+        description: 'Commit active policy (unchecked = review only)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: xzynex-update-policy
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NEW_TAG: ${{ inputs.new_tag }}
+      APK_ASSET: ${{ inputs.apk_asset }}
+      UPDATE_GRACE: ${{ inputs.update_grace }}
+      OUTDATED_GRACE: ${{ inputs.outdated_grace }}
+      WHATS_NEW: ${{ inputs.whats_new }}
+      EXPECTED_SIGNER: '2905FAF0E739191BD84A76EAD8FDB509FB77B680CEF88D5A413F19BF6F1068EE'
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Require default branch and validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
+          [[ "$NEW_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+          [[ "$APK_ASSET" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.apk$ ]]
+          for value in "$UPDATE_GRACE" "$OUTDATED_GRACE"; do
+            [[ -z "$value" || "$value" =~ ^([1-9]|1[0-9]|2[0-4])h$ ]] || { echo 'Invalid grace time'; exit 1; }
+          done
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Read existing release and download signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(gh repo view "$GITHUB_REPOSITORY" --json visibility --jq .visibility)" == PUBLIC ]] || { echo "Public release repository required for this candidate"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/xzynex"
+          cd "$RUNNER_TEMP/xzynex"
+          gh release view "$NEW_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets,body,publishedAt > release.json
+          python3 - <<'PY'
+          import json, os
+          r = json.load(open('release.json'))
+          assert not r['isDraft'] and r['publishedAt'], 'Publish release first'
+          assert r['tagName'] == os.environ['NEW_TAG'], 'Tag mismatch'
+          assert len([a for a in r['assets'] if a['name'] == os.environ['APK_ASSET']]) == 1, 'APK asset missing'
+          assert (os.environ['WHATS_NEW'].strip() or (r['body'] or '').strip()), 'Release notes are empty'
+          PY
+          gh release download "$NEW_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$APK_ASSET" --dir .
+      - uses: android-actions/setup-android@v4
+      - name: Install APK inspection tools (no app build)
+        run: sdkmanager 'build-tools;36.0.0'
+      - name: Verify APK identity and produce candidate policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/xzynex"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --min-sdk-version 29 --verbose --print-certs "$dir/$APK_ASSET" > "$dir/signature.txt"
+          "$tools/aapt2" dump badging "$dir/$APK_ASSET" > "$dir/badging.txt"
+          python3 - <<'PY'
+          import base64, datetime, hashlib, json, os, re
+          from pathlib import Path
+          e = os.environ
+          d = Path(e['RUNNER_TEMP']) / 'xzynex'
+          sig = (d/'signature.txt').read_text()
+          certs = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})\s*$', sig, re.M)
+          if len(certs) != 1 or certs[0].upper() != e['EXPECTED_SIGNER']:
+              raise SystemExit('Unexpected APK signing certificate')
+          # The following step also checks V1-V3 as in the original workflow.
+          badging = (d/'badging.txt').read_text()
+          m = re.search(r"^package: name='one\.xzynex\.dev' versionCode='([0-9]+)' versionName='([^']+)'", badging, re.M)
+          if not m: raise SystemExit('Unexpected APK package')
+          code, version = int(m[1]), m[2]
+          if version.removeprefix('v') != e['NEW_TAG'].removeprefix('v'):
+              raise SystemExit('Release tag and APK versionName do not match')
+          if not re.search(r"^sdkVersion:'29'\s*$", badging, re.M): raise SystemExit('Expected Android 10+ minimum')
+          if not re.search(r"^native-code:\s*'arm64-v8a'\s*$", badging, re.M): raise SystemExit('Expected ARM64-only APK')
+          if re.search(r'^application-debuggable\s*$', badging, re.M): raise SystemExit('Debug APK rejected')
+          apk = d/e['APK_ASSET']
+          with apk.open('rb') as f: digest = hashlib.file_digest(f,'sha256').hexdigest()
+          r = json.loads((d/'release.json').read_text())
+          a = next(a for a in r['assets'] if a['name'] == e['APK_ASSET'])
+          if a['size'] != apk.stat().st_size: raise SystemExit('Asset size mismatch')
+          # Old tag is derived from the active policy, never from a form input.
+          # First publication bootstraps from the approved RC00 baseline.
+          path = Path('updates/xzynex-update.json')
+          old = None
+          if path.exists():
+              old = json.loads(base64.b64decode(json.loads(path.read_text())['payload_b64'], validate=True))
+          old_tag = old['new_tag'] if old else 'v0.96.1-rc00'
+          old_code = old['version_code'] if old else 228
+          same_release = bool(old and e['NEW_TAG'] == old_tag)
+          if same_release:
+              if code != old_code or digest != old['apk_sha256'] or a['name'] != old['apk_asset']:
+                  raise SystemExit('Existing tag cannot be reused for a different APK')
+          elif code <= old_code:
+              raise SystemExit('New APK versionCode must exceed active versionCode')
+          def grace(s):
+              if not s: return None
+              if not re.fullmatch(r'(?:[1-9]|1[0-9]|2[0-4])h', s): raise ValueError('Invalid grace time')
+              return int(s[:-1])*3600
+          policy = dict(schema_version=1, policy_revision=(old['policy_revision']+1 if old else 1),
+              old_tag=old['old_tag'] if same_release else old_tag,
+              previous_version_code=old['previous_version_code'] if same_release else old_code,
+              new_tag=e['NEW_TAG'], package_name='one.xzynex.dev', version_code=code,
+              version_name=version, signer_sha256=certs[0].upper(), apk_sha256=digest,
+              apk_asset=a['name'], apk_size_bytes=apk.stat().st_size,
+              apk_url='https://github.com/'+e['GITHUB_REPOSITORY']+'/releases/download/'+e['NEW_TAG']+'/'+a['name'],
+              whats_new=e['WHATS_NEW'].strip() or r['body'], release_published_at=r['publishedAt'],
+              policy_created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              update_grace_seconds=grace(e['UPDATE_GRACE']), outdated_grace_seconds=grace(e['OUTDATED_GRACE']),
+              require_official_signature=True, keep_existing_vpn_session=True, block_reconnect_after_expiry=True)
+          (d/'policy.json').write_text(json.dumps(policy,ensure_ascii=False,sort_keys=True,separators=(',',':'))+'\n')
+          with open(e['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write(f"## xZynex update review\n\nOld tag: `{old_tag}`\n\nNew tag: `{e['NEW_TAG']}`\n\nVersion code: {code}\n\nAPK signature: verified\n\nUpdate grace: {e['UPDATE_GRACE'] or 'No limit'}\n\nOutdated grace: {e['OUTDATED_GRACE'] or 'No limit'}\n")
+          PY
+      - name: Verify signature schemes V1 through V3
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/xzynex"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --min-sdk-version 23 --verbose --print-certs "$dir/$APK_ASSET" > "$dir/schemes.txt"
+          grep -F 'Verified using v1 scheme (JAR signing): true' "$dir/schemes.txt"
+          grep -F 'Verified using v2 scheme (APK Signature Scheme v2): true' "$dir/schemes.txt"
+          grep -F 'Verified using v3 scheme (APK Signature Scheme v3): true' "$dir/schemes.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xzynex-update-review
+          path: |
+            ${{ runner.temp }}/xzynex/policy.json
+            ${{ runner.temp }}/xzynex/signature.txt
+            ${{ runner.temp }}/xzynex/schemes.txt
+            ${{ runner.temp }}/xzynex/badging.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    # Explicit opt-in only. Set up the protected environment and signing key first.
+    if: ${{ inputs.publish }}
+    needs: review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: update-publication
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: xzynex-update-review
+          path: ${{ runner.temp }}/xzynex-review
+      - name: Sign policy and commit active update
+        env:
+          POLICY_SIGNING_KEY: ${{ secrets.UPDATE_POLICY_SIGNING_KEY }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/xzynex-review"
+          key="$RUNNER_TEMP/xzynex-policy-key.pem"
+          trap 'rm -f "$key"' EXIT
+          [[ -n "$POLICY_SIGNING_KEY" ]] || { echo 'Policy signing key missing'; exit 1; }
+          printf '%s\n' "$POLICY_SIGNING_KEY" > "$key"
+          unset POLICY_SIGNING_KEY
+          openssl rsa -in "$key" -check -noout
+          openssl pkey -in "$key" -pubout -out "$dir/policy-public.pem"
+          openssl dgst -sha256 -sign "$key" -out "$dir/policy.sig" "$dir/policy.json"
+          openssl dgst -sha256 -verify "$dir/policy-public.pem" -signature "$dir/policy.sig" "$dir/policy.json"
+          mkdir -p updates
+          python3 - <<'PY'
+          import base64, json, os
+          from pathlib import Path
+          d=Path(os.environ['RUNNER_TEMP'])/'xzynex-review'
+          p=json.loads((d/'policy.json').read_text())
+          target=Path('updates/xzynex-update.json')
+          if target.exists():
+              old=json.loads(base64.b64decode(json.loads(target.read_text())['payload_b64'],validate=True))
+              if p['policy_revision'] != old['policy_revision']+1:
+                  raise SystemExit('Active policy changed since review; run again')
+          elif p['policy_revision'] != 1:
+              raise SystemExit('Active policy missing; run again')
+          envelope=dict(algorithm='RS256',payload_b64=base64.b64encode((d/'policy.json').read_bytes()).decode(),signature_b64=base64.b64encode((d/'policy.sig').read_bytes()).decode())
+          target.write_text(json.dumps(envelope,indent=2)+'\n')
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add updates/xzynex-update.json
+          git commit -m 'Publish xZynex update policy'
+          git push origin "HEAD:$DEFAULT_BRANCH"
+          echo 'Update policy committed. App integration is required to enforce it.' >> "$GITHUB_STEP_SUMMARY"
