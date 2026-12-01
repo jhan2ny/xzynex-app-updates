@@ -1,0 +1,47 @@
+name: xZynex Test Policy Signing Key
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify-key:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: update-publication
+    timeout-minutes: 5
+    steps:
+      - name: Verify configured key and test signature
+        shell: bash
+        env:
+          POLICY_SIGNING_KEY: ${{ secrets.UPDATE_POLICY_SIGNING_KEY }}
+          EXPECTED_SHA256: bea93e372f9e79d5d8027b156138b48f2de8cee685e78585f9eecc7aff793943
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          if [[ -z "$POLICY_SIGNING_KEY" ]]; then
+            echo '::error::UPDATE_POLICY_SIGNING_KEY is missing.'
+            exit 1
+          fi
+          printf '%s\n' "$POLICY_SIGNING_KEY" > "$work/private.pem"
+          unset POLICY_SIGNING_KEY
+          if ! openssl pkey -in "$work/private.pem" -passin pass: -check -noout > /dev/null 2>&1; then
+            echo '::error::Invalid private key PEM.'
+            exit 1
+          fi
+          openssl pkey -in "$work/private.pem" -passin pass: -pubout -out "$work/public.pem"
+          actual=$(openssl pkey -pubin -in "$work/public.pem" -outform DER | sha256sum | cut -d ' ' -f 1)
+          if [[ "$actual" != "$EXPECTED_SHA256" ]]; then
+            echo '::error::The private key does not match the expected public key.'
+            exit 1
+          fi
+          printf '%s\n' 'xZynex signing key test only; not an update policy.' > "$work/test.txt"
+          openssl dgst -sha256 -sign "$work/private.pem" -passin pass: -out "$work/test.sig" "$work/test.txt"
+          openssl dgst -sha256 -verify "$work/public.pem" -signature "$work/test.sig" "$work/test.txt"
+          {
+            echo '### xZynex signing key test: PASSED'
+            echo '- Private key is valid.'
+            echo '- Public key fingerprint matches.'
+            echo '- Test signature verified.'
+            echo '- No APK built, no release or update policy published.'
+          } >> "$GITHUB_STEP_SUMMARY"
