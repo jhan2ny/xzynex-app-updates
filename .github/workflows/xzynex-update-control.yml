@@ -165,7 +165,7 @@ jobs:
           code, version = int(m[1]), m[2]
           if version.removeprefix('v') != e['NEW_TAG'].removeprefix('v'):
               raise SystemExit('Release tag and APK versionName do not match')
-          if not re.search(r"^sdkVersion:'29'\s*$", badging, re.M): raise SystemExit('Expected Android 10+ minimum')
+          if not re.search(r"^(?:minSdkVersion|sdkVersion):\s*'29'\s*$", badging, re.M): raise SystemExit('Expected Android 10+ minimum')
           if not re.search(r"^native-code:\s*'arm64-v8a'\s*$", badging, re.M): raise SystemExit('Expected ARM64-only APK')
           if re.search(r'^application-debuggable\s*$', badging, re.M): raise SystemExit('Debug APK rejected')
           apk = d/e['APK_ASSET']
