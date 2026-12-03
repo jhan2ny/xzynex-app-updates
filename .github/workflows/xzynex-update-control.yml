@@ -1,75 +1,23 @@
 name: xZynex Update Control
 
-# RC03 signed policy publisher: release-only public repository. Latest release auto-detected.
+# RC04 signed policy publisher: release-only public repository. Latest release auto-detected.
 # Upload the owner-signed APK to a GitHub Release first.
-# The custom control center can later upload the APK and dispatch this workflow.
+# Native GitHub browser form; no external control service.
 on:
   workflow_dispatch:
     inputs:
-      update_grace:
-        description: Update grace period
+      mode:
+        description: Release mode
         type: choice
-        required: true
-        default: No limit
+        default: Official
         options:
-          - No limit
-          - 15s (Testing)
-          - 1h
-          - 2h
-          - 3h
-          - 4h
-          - 5h
-          - 6h
-          - 7h
-          - 8h
-          - 9h
-          - 10h
-          - 11h
-          - 12h
-          - 13h
-          - 14h
-          - 15h
-          - 16h
-          - 17h
-          - 18h
-          - 19h
-          - 20h
-          - 21h
-          - 22h
-          - 23h
-          - 24h
-      outdated_grace:
-        description: Outdated installation grace period
-        type: choice
-        required: true
-        default: No limit
-        options:
-          - No limit
-          - 15s (Testing)
-          - 1h
-          - 2h
-          - 3h
-          - 4h
-          - 5h
-          - 6h
-          - 7h
-          - 8h
-          - 9h
-          - 10h
-          - 11h
-          - 12h
-          - 13h
-          - 14h
-          - 15h
-          - 16h
-          - 17h
-          - 18h
-          - 19h
-          - 20h
-          - 21h
-          - 22h
-          - 23h
-          - 24h
+          - Official
+          - Simulated
+      grace_period:
+        description: 'Optional: blank = no limit; update 5s-24h, outdated 5s-50s; examples 49s, 51s-34s, 1m-50s'
+        type: string
+        required: false
+        default: ''
       whats_new:
         description: 'Optional editable release notes (empty = use GitHub release notes)'
         type: string
@@ -88,11 +36,11 @@ concurrency:
 
 jobs:
   review:
+    if: ${{ inputs.mode == 'Official' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      UPDATE_GRACE: ${{ inputs.update_grace }}
-      OUTDATED_GRACE: ${{ inputs.outdated_grace }}
+      GRACE_PERIOD: ${{ inputs.grace_period }}
       WHATS_NEW: ${{ inputs.whats_new }}
       EXPECTED_SIGNER: '2905FAF0E739191BD84A76EAD8FDB509FB77B680CEF88D5A413F19BF6F1068EE'
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -102,9 +50,29 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$DEFAULT_BRANCH" == main && "$GITHUB_REF" == "refs/heads/main" ]]
-          for value in "$UPDATE_GRACE" "$OUTDATED_GRACE"; do
-            [[ -z "$value" || "$value" == "No limit" || "$value" == "15s (Testing)" || "$value" =~ ^([1-9]|1[0-9]|2[0-4])h$ ]] || { echo 'Invalid grace time'; exit 1; }
-          done
+          python3 - <<'PY'
+          import os,re
+          def parse_duration(text):
+              text=text.strip().lower()
+              if text == 'no limit': return None
+              m=re.fullmatch(r'([0-9]{1,6})([smhd])',text)
+              if not m: raise SystemExit('Invalid grace: use s, m, h or d')
+              return int(m[1])*dict(s=1,m=60,h=3600,d=86400)[m[2]]
+          def periods(raw):
+              if not raw.strip(): return None,None
+              parts=raw.split('-')
+              if len(parts)>2: raise SystemExit('Use Update or Update-Outdated')
+              u=parse_duration(parts[0])
+              o=parse_duration(parts[1]) if len(parts)==2 else (u if u is not None and u<=50 else None)
+              if u is not None and not 5<=u<=86400: raise SystemExit('Update grace must be 5s to 24h')
+              if o is not None and not 5<=o<=50: raise SystemExit('Outdated grace must be 5s to 50s')
+              return u,o
+          u,o=periods(os.environ['GRACE_PERIOD'])
+          with open(os.environ['GITHUB_ENV'],'a') as f:
+              f.write(f'UPDATE_GRACE_SECONDS={u if u is not None else "none"}\nOUTDATED_GRACE_SECONDS={o if o is not None else "none"}\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write(f'## Grace period\n\nUpdate: {str(u)+"s" if u is not None else "No limit"}\n\nOutdated: {str(o)+"s" if o is not None else "No limit"}\n')
+          PY
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
@@ -129,7 +97,6 @@ jobs:
           assert len(apks) == 1, 'Latest release must contain exactly one APK'
           asset = apks[0]
           assert re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*\.apk', asset), 'Unsupported APK asset name'
-          assert (os.environ['WHATS_NEW'].strip() or (r['body'] or '').strip()), 'Release notes are empty'
           with open(os.environ['GITHUB_ENV'], 'a') as f:
               f.write(f'NEW_TAG={tag}\nAPK_ASSET={asset}\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
@@ -173,7 +140,8 @@ jobs:
           r = json.loads((d/'release.json').read_text())
           a = next(a for a in r['assets'] if a['name'] == e['APK_ASSET'])
           if not 0 < apk.stat().st_size <= 256*1024*1024: raise SystemExit('APK size outside client limits')
-          if len(e['WHATS_NEW'].strip() or r['body']) > 16000: raise SystemExit('Release notes exceed client limit')
+          notes = e['WHATS_NEW'] if e['WHATS_NEW'].strip() else ((r['body'] or '') if (r['body'] or '').strip() else 'xZynex '+version+'\n\nOfficial signed APK release.')
+          if len(notes.encode('utf-16-le'))//2 > 16000: raise SystemExit('Release notes exceed client limit')
           if a['size'] != apk.stat().st_size: raise SystemExit('Asset size mismatch')
           # Old tag is derived from the active policy, never from a form input.
           # First publication bootstraps from the approved RC00 baseline.
@@ -205,15 +173,16 @@ jobs:
                   raise SystemExit('Existing tag cannot be reused for a different APK')
           elif code <= old_code:
               raise SystemExit('New APK versionCode must exceed active versionCode')
-          def grace(s):
-              if not s or s == "No limit": return None
-              if s == "15s (Testing)": return 15
-              if not re.fullmatch(r'(?:[1-9]|1[0-9]|2[0-4])h', s): raise ValueError('Invalid grace time')
-              return int(s[:-1])*3600
-          # RC01/RC02 reject 15s. Do not activate a testing policy until RC03 is the previous active release.
+          def grace(s): return None if s=='none' else int(s)
+          update_grace=grace(e['UPDATE_GRACE_SECONDS'])
+          outdated_grace=grace(e['OUTDATED_GRACE_SECONDS'])
           previous_code = old['previous_version_code'] if same_release else old_code
-          if 15 in (grace(e['UPDATE_GRACE']), grace(e['OUTDATED_GRACE'])) and previous_code < 231:
-              raise SystemExit('15s testing requires RC03 or newer as previous active release. Publish RC03 with No limit first.')
+          # Older clients cannot parse arbitrary durations. RC04 must be active first.
+          for n in (update_grace,outdated_grace):
+              if n is None: continue
+              if n==15 and previous_code>=231: continue
+              if n>=3600 and n%3600==0: continue
+              if previous_code<232: raise SystemExit('Publish RC04 with blank grace first; flexible durations require RC04 clients.')
           policy = dict(schema_version=1, policy_revision=(old['policy_revision']+1 if old else 1),
               old_tag=old['old_tag'] if same_release else old_tag,
               previous_version_code=old['previous_version_code'] if same_release else old_code,
@@ -221,13 +190,13 @@ jobs:
               version_name=version, signer_sha256=certs[0].upper(), apk_sha256=digest,
               apk_asset=a['name'], apk_size_bytes=apk.stat().st_size,
               apk_url='https://github.com/'+e['GITHUB_REPOSITORY']+'/releases/download/'+e['NEW_TAG']+'/'+a['name'],
-              whats_new=e['WHATS_NEW'].strip() or r['body'], release_published_at=r['publishedAt'],
+              whats_new=notes, release_published_at=r['publishedAt'],
               policy_created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-              update_grace_seconds=grace(e['UPDATE_GRACE']), outdated_grace_seconds=grace(e['OUTDATED_GRACE']),
+              update_grace_seconds=update_grace, outdated_grace_seconds=outdated_grace,
               require_official_signature=True, keep_existing_vpn_session=True, block_reconnect_after_expiry=True)
           (d/'policy.json').write_text(json.dumps(policy,ensure_ascii=False,sort_keys=True,separators=(',',':'))+'\n')
           with open(e['GITHUB_STEP_SUMMARY'],'a') as f:
-              f.write(f"## xZynex update review\n\nOld tag: `{old_tag}`\n\nNew tag: `{e['NEW_TAG']}`\n\nVersion code: {code}\n\nAPK signature: verified\n\nUpdate grace: {e['UPDATE_GRACE'] or 'No limit'}\n\nOutdated grace: {e['OUTDATED_GRACE'] or 'No limit'}\n")
+              f.write(f"## xZynex update review\n\nOld tag: `{old_tag}`\n\nNew tag: `{e['NEW_TAG']}`\n\nVersion code: {code}\n\nAPK signature: verified\n\nUpdate grace: {update_grace if update_grace is not None else 'No limit'}\n\nOutdated grace: {outdated_grace if outdated_grace is not None else 'No limit'}\n")
           PY
       - name: Verify signature schemes V1 through V3
         shell: bash
@@ -252,7 +221,7 @@ jobs:
 
   publish:
     # Explicit opt-in only. Set up the protected environment and signing key first.
-    if: ${{ inputs.publish }}
+    if: ${{ inputs.mode == 'Official' && inputs.publish }}
     needs: review
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -328,3 +297,51 @@ jobs:
           git commit -m 'Publish xZynex update policy'
           git push origin "HEAD:$DEFAULT_BRANCH"
           echo 'Signed update policy committed.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Normalize release title and notes after policy publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,subprocess
+          from pathlib import Path
+          d=Path(os.environ['RUNNER_TEMP'])/'xzynex-review'
+          p=json.loads((d/'policy.json').read_text())
+          repo=os.environ['GITHUB_REPOSITORY']
+          latest=json.loads(subprocess.check_output(['gh','release','view','--repo',repo,'--json','tagName,isDraft,isPrerelease']))
+          if latest['tagName']!=p['new_tag'] or latest['isDraft'] or latest['isPrerelease']:
+              raise SystemExit('Policy published, but release changed; metadata and cleanup skipped')
+          notes=d/'release-notes.md';notes.write_text(p['whats_new'],encoding='utf-8')
+          subprocess.run(['gh','release','edit',p['new_tag'],'--repo',repo,'--title','xZynex v'+p['version_name'].removeprefix('v'),'--notes-file',str(notes)],check=True)
+          PY
+      - name: Retain latest three official release APKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,re,subprocess
+          from pathlib import Path
+          d=Path(os.environ['RUNNER_TEMP'])/'xzynex-review'
+          p=json.loads((d/'policy.json').read_text());repo=os.environ['GITHUB_REPOSITORY']
+          def version(tag):
+              m=re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)(?:-rc(\d+))?',tag)
+              return (*map(int,m.groups()[:3]),m[4] is None,int(m[4] or 0)) if m else None
+          def api(*args): return subprocess.check_output(['gh','api',*args])
+          def check_latest():
+              if json.loads(api('repos/'+repo+'/releases/latest'))['tag_name']!=p['new_tag']:
+                  raise SystemExit('Latest release changed; stop cleanup')
+          check_latest();active=version(p['new_tag'])
+          pages=json.loads(api('--paginate','--slurp','repos/'+repo+'/releases?per_page=100'))
+          eligible=[]
+          for release in (r for page in pages for r in page):
+              tag=release['tag_name'];v=version(tag)
+              if release['draft'] or release['prerelease'] or v is None or v>active: continue
+              apks=[a for a in release['assets'] if a['name'].lower().endswith('.apk')]
+              expected='xZynex-v'+tag.removeprefix('v')+'-release.apk'
+              if len(apks)==1 and (apks[0]['name']==expected or tag==p['new_tag'] and apks[0]['name']==p['apk_asset']):
+                  eligible.append((v,tag,apks[0]))
+          eligible.sort(key=lambda item:item[0],reverse=True)
+          if not eligible or eligible[0][1]!=p['new_tag'] or len({
